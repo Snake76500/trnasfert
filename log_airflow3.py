@@ -51,13 +51,89 @@ SENSITIVE_KEY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Clés exclues par défaut du masquage (ex: workspace, workspace_token, ws-secret).
+DEFAULT_EXCLUDED_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)(?:^|[_\-\.\s])workspace(?:$|[_\-\.\s])"),
+    re.compile(r"(?i)^ws-"),
+)
+
+# Valeurs exclues par défaut du masquage (ex: "workspace", "ws-prod-123").
+DEFAULT_EXCLUDED_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)^workspace$"),
+    re.compile(r"(?i)^ws-"),
+)
+
 # Clés techniques structlog à ne jamais masquer entièrement par leur nom.
 _STRUCTLOG_RESERVED_KEYS = frozenset(
     {"event", "timestamp", "level", "logger", "chan", "loc", "filename", "lineno"}
 )
 
-# Motifs regex par défaut pour détecter et offusquer les secrets dans les chaînes.
-# Chaque entrée est un tuple (regex_compilée, remplacement).
+# Motifs regex clé/valeur sensibles avec prise en charge des exclusions de clés/valeurs.
+# Format : (regex_compilée, mode) où mode vaut :
+#   - "quoted_kv" : règle 5a (group 1 = clé+sep, group 2 = quote)
+#   - "any_kv"    : règle 5b (group 1 = clé+sep, valeur non quotée / set / liste)
+#   - "plain_kv"  : règles 6 & 7 (group 1 = clé+sep, remplacement = group(1) + mask)
+_KEY_VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # 5a. Paires clé/valeur JSON ou repr() dict Python avec valeur entre guillemets :
+    #     'password': 'xxx', "api_key": "xxx", 'db_password': "a, b}"
+    (
+        re.compile(
+            r"(?i)(['\"][^'\"]*(?:"
+            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
+            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
+            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
+            r")[^'\"]*['\"]\s*:\s*)(['\"])(?:\\.|(?!\2).)*\2(?=\s*(?:[,}\]\)]|$))"
+        ),
+        "quoted_kv",
+    ),
+    # 5b. Paires clé/valeur JSON ou repr() dict Python avec set, liste, tuple,
+    #     valeur non quotée ou guillemets mal formés :
+    #     'db_password': {'xxx'}, 'db_password': ['xxx'], 'db_password': ''xxx"
+    (
+        re.compile(
+            r"(?i)(['\"][^'\"]*(?:"
+            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
+            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
+            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
+            r")[^'\"]*['\"]\s*:\s*)"
+            r"(?!\s)(?!(?:None|null|True|False|true|false)\b|['\"]?\*\*\*['\"]?(?:\s*(?:[,}\]\)]|$)))"
+            r"(?:\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\)|[^,}\]\r\n]+)"
+        ),
+        "any_kv",
+    ),
+    # 6. Paires clé=valeur ou clé:valeur en texte brut / query string / logs :
+    #    password=xxx, api_key="xxx", token: xxx
+    (
+        re.compile(
+            r"(?i)(\b[A-Za-z0-9_.\-]*(?:"
+            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
+            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
+            r"private[_\-]?key|client[_\-]?secret|token"
+            r")[A-Za-z0-9_.\-]*\s*[:=]\s*)"
+            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
+        ),
+        "plain_kv",
+    ),
+    # 7. Mot-clé sensible suivi d'un espace et d'une valeur (sans = ni :) :
+    #    "ceci est un password dfsgdfgdfgdfgdf", "token abc12345"
+    (
+        re.compile(
+            r"(?i)(\b(?:"
+            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
+            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
+            r"private[_\-]?key|client[_\-]?secret|token"
+            r")\s+)"
+            r"(?!(?:is|are|was|were|for|to|in|of|from|with|not|empty|missing|"
+            r"invalid|valid|expired|changed|updated|reset|required|set|found|"
+            r"est|sont|pour|de|du|des|dans|avec|sans|vide|invalide|valide|"
+            r"expir[eé]|requis|trouv[eé]|manquant|d[eé]fini)\b)"
+            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
+        ),
+        "plain_kv",
+    ),
+)
+
+# Motifs regex statiques (PEM, URI, Authorization, Bearer).
 DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 1. Blocs de clés privées PEM
     (
@@ -83,63 +159,6 @@ DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]+=*)"),
         rf"\1{MASK}",
     ),
-    # 5a. Paires clé/valeur JSON ou repr() dict Python avec valeur entre guillemets :
-    #     'password': 'xxx', "api_key": "xxx", 'db_password': "a, b}"
-    (
-        re.compile(
-            r"(?i)(['\"][^'\"]*(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
-            r")[^'\"]*['\"]\s*:\s*)(['\"])(?:\\.|(?!\2).)*\2(?=\s*(?:[,}\]\)]|$))"
-        ),
-        rf"\1\2{MASK}\2",
-    ),
-    # 5b. Paires clé/valeur JSON ou repr() dict Python avec set, liste, tuple,
-    #     valeur non quotée ou guillemets mal formés :
-    #     'db_password': {'xxx'}, 'db_password': ['xxx'], 'db_password': ''xxx"
-    (
-        re.compile(
-            r"(?i)(['\"][^'\"]*(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
-            r")[^'\"]*['\"]\s*:\s*)"
-            r"(?!\s)(?!(?:None|null|True|False|true|false)\b|['\"]?\*\*\*['\"]?(?:\s*(?:[,}\]\)]|$)))"
-            r"(?:\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\)|[^,}\]\r\n]+)"
-        ),
-        rf"\1'{MASK}'",
-    ),
-    # 6. Paires clé=valeur ou clé:valeur en texte brut / query string / logs :
-    #    password=xxx, api_key="xxx", token: xxx
-    (
-        re.compile(
-            r"(?i)(\b[A-Za-z0-9_.\-]*(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"private[_\-]?key|client[_\-]?secret|token"
-            r")[A-Za-z0-9_.\-]*\s*[:=]\s*)"
-            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
-        ),
-        rf"\1{MASK}",
-    ),
-    # 7. Mot-clé sensible suivi d'un espace et d'une valeur (sans = ni :) :
-    #    "ceci est un password dfsgdfgdfgdfgdf", "token abc12345"
-    (
-        re.compile(
-            r"(?i)(\b(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"private[_\-]?key|client[_\-]?secret|token"
-            r")\s+)"
-            r"(?!(?:is|are|was|were|for|to|in|of|from|with|not|empty|missing|"
-            r"invalid|valid|expired|changed|updated|reset|required|set|found|"
-            r"est|sont|pour|de|du|des|dans|avec|sans|vide|invalide|valide|"
-            r"expir[eé]|requis|trouv[eé]|manquant|d[eé]fini)\b)"
-            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
-        ),
-        rf"\1{MASK}",
-    ),
 )
 
 _RETURNED_VALUE_PREFIX_RE = re.compile(
@@ -156,6 +175,8 @@ class SecretObfuscator:
         mask: str = MASK,
         min_secret_length: int = 5,
         mask_entire_return_value: bool = False,
+        excluded_key_patterns: Iterable[str | re.Pattern[str]] | None = None,
+        excluded_value_patterns: Iterable[str | re.Pattern[str]] | None = None,
     ) -> None:
         self.mask = mask
         self.min_secret_length = min_secret_length
@@ -163,6 +184,22 @@ class SecretObfuscator:
         self._patterns: list[tuple[re.Pattern[str], str]] = list(
             patterns if patterns is not None else DEFAULT_REGEX_PATTERNS
         )
+        self._excluded_key_patterns: list[re.Pattern[str]] = [
+            re.compile(p) if isinstance(p, str) else p
+            for p in (
+                excluded_key_patterns
+                if excluded_key_patterns is not None
+                else DEFAULT_EXCLUDED_KEY_PATTERNS
+            )
+        ]
+        self._excluded_value_patterns: list[re.Pattern[str]] = [
+            re.compile(p) if isinstance(p, str) else p
+            for p in (
+                excluded_value_patterns
+                if excluded_value_patterns is not None
+                else DEFAULT_EXCLUDED_VALUE_PATTERNS
+            )
+        ]
         self._exact_secrets: set[str] = set()
         self._exact_pattern: re.Pattern[str] | None = None
         self._lock = threading.RLock()
@@ -173,6 +210,32 @@ class SecretObfuscator:
         repl = replacement if replacement is not None else self.mask
         with self._lock:
             self._patterns.append((compiled, repl))
+
+    def add_excluded_key_pattern(self, pattern: str | re.Pattern[str]) -> None:
+        """Exclut du masquage les clés correspondant au motif regex."""
+        compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+        with self._lock:
+            self._excluded_key_patterns.append(compiled)
+
+    def add_excluded_value_pattern(self, pattern: str | re.Pattern[str]) -> None:
+        """Exclut du masquage les valeurs correspondant au motif regex."""
+        compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+        with self._lock:
+            self._excluded_value_patterns.append(compiled)
+
+    def is_excluded_key(self, key: Any) -> bool:
+        if not isinstance(key, str) or not key:
+            return False
+        with self._lock:
+            patterns = tuple(self._excluded_key_patterns)
+        return any(p.search(key) for p in patterns)
+
+    def is_excluded_value(self, value: Any) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        with self._lock:
+            patterns = tuple(self._excluded_value_patterns)
+        return any(p.search(value) for p in patterns)
 
     def register_secret(self, value: Any) -> None:
         """Enregistre une valeur exacte à masquer partout dans les logs."""
@@ -208,6 +271,22 @@ class SecretObfuscator:
             return False
         return bool(SENSITIVE_KEY_PATTERN.search(key))
 
+    def _replace_kv_match(self, match: re.Match[str], mode: str) -> str:
+        prefix = match.group(1)
+        raw_key = prefix.rstrip(" \t\r\n:=").strip("'\"")
+        raw_val = match.group(0)[len(prefix) :].strip()
+        unquoted_val = raw_val.strip("'\"")
+
+        if self.is_excluded_key(raw_key) or self.is_excluded_value(unquoted_val):
+            return match.group(0)
+
+        if mode == "quoted_kv":
+            quote = match.group(2)
+            return f"{prefix}{quote}{self.mask}{quote}"
+        if mode == "any_kv":
+            return f"{prefix}'{self.mask}'"
+        return f"{prefix}{self.mask}"
+
     def mask_string(self, text: str) -> str:
         """Offusque les secrets connus et les motifs sensibles dans une chaîne."""
         if not text:
@@ -229,6 +308,9 @@ class SecretObfuscator:
         for regex, repl in patterns:
             result = regex.sub(repl, result)
 
+        for regex, mode in _KEY_VALUE_REGEX_RULES:
+            result = regex.sub(lambda m, md=mode: self._replace_kv_match(m, md), result)
+
         return result
 
     def redact(self, value: Any, *, key_hint: str | None = None, _depth: int = 0) -> Any:
@@ -236,8 +318,13 @@ class SecretObfuscator:
         if _depth > 10:
             return value
 
+        if key_hint is not None and self.is_excluded_key(key_hint):
+            return value
+
         if key_hint is not None and self.is_sensitive_key(key_hint):
             if value is None or value == "":
+                return value
+            if isinstance(value, str) and self.is_excluded_value(value):
                 return value
             return self.mask
 
@@ -266,13 +353,28 @@ class SecretObfuscator:
         return value
 
 
+def _parse_env_patterns(env_var: str) -> list[re.Pattern[str]]:
+    raw = os.getenv(env_var, "").strip()
+    if not raw:
+        return []
+    return [re.compile(p.strip()) for p in raw.split(",") if p.strip()]
+
+
 # Instance globale par défaut (configurable via variables d'environnement)
 _DEFAULT_MASK_ENTIRE_RETURN = os.getenv(
     "AIRFLOW3_MASK_ENTIRE_RETURN_VALUE", "false"
 ).lower() in ("1", "true", "yes")
 
 default_obfuscator = SecretObfuscator(
-    mask_entire_return_value=_DEFAULT_MASK_ENTIRE_RETURN
+    mask_entire_return_value=_DEFAULT_MASK_ENTIRE_RETURN,
+    excluded_key_patterns=(
+        *DEFAULT_EXCLUDED_KEY_PATTERNS,
+        *_parse_env_patterns("AIRFLOW3_MASK_EXCLUDED_KEYS"),
+    ),
+    excluded_value_patterns=(
+        *DEFAULT_EXCLUDED_VALUE_PATTERNS,
+        *_parse_env_patterns("AIRFLOW3_MASK_EXCLUDED_VALUES"),
+    ),
 )
 
 
@@ -514,6 +616,8 @@ _INSTALLED = False
 def install(
     *,
     extra_patterns: Iterable[tuple[str | re.Pattern[str], str | None]] | None = None,
+    excluded_key_patterns: Iterable[str | re.Pattern[str]] | None = None,
+    excluded_value_patterns: Iterable[str | re.Pattern[str]] | None = None,
     mask_entire_return_value: bool | None = None,
 ) -> SecretObfuscator:
     """Active l'offuscation des logs pour Airflow 3 (idempotent).
@@ -531,6 +635,14 @@ def install(
         if extra_patterns:
             for pat, repl in extra_patterns:
                 default_obfuscator.add_pattern(pat, repl)
+
+        if excluded_key_patterns:
+            for pat in excluded_key_patterns:
+                default_obfuscator.add_excluded_key_pattern(pat)
+
+        if excluded_value_patterns:
+            for pat in excluded_value_patterns:
+                default_obfuscator.add_excluded_value_pattern(pat)
 
         _patch_stdlib_logger_handle(default_obfuscator)
         _patch_structlog_configure(default_obfuscator)
