@@ -83,17 +83,32 @@ DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]+=*)"),
         rf"\1{MASK}",
     ),
-    # 5. Paires clé/valeur JSON ou repr() dict Python :
-    #    'password': 'xxx', "api_key": "xxx", 'secret': "xxx"
+    # 5a. Paires clé/valeur JSON ou repr() dict Python avec valeur entre guillemets :
+    #     'password': 'xxx', "api_key": "xxx", 'db_password': "a, b}"
     (
         re.compile(
             r"(?i)(['\"][^'\"]*(?:"
             r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
             r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
             r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
-            r")[^'\"]*['\"]\s*:\s*)(['\"])(?:\\.|(?!\2).)*\2"
+            r")[^'\"]*['\"]\s*:\s*)(['\"])(?:\\.|(?!\2).)*\2(?=\s*(?:[,}\]\)]|$))"
         ),
         rf"\1\2{MASK}\2",
+    ),
+    # 5b. Paires clé/valeur JSON ou repr() dict Python avec set, liste, tuple,
+    #     valeur non quotée ou guillemets mal formés :
+    #     'db_password': {'xxx'}, 'db_password': ['xxx'], 'db_password': ''xxx"
+    (
+        re.compile(
+            r"(?i)(['\"][^'\"]*(?:"
+            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
+            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
+            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
+            r")[^'\"]*['\"]\s*:\s*)"
+            r"(?!\s)(?!(?:None|null|True|False|true|false)\b|['\"]?\*\*\*['\"]?(?:\s*(?:[,}\]\)]|$)))"
+            r"(?:\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\)|[^,}\]\r\n]+)"
+        ),
+        rf"\1'{MASK}'",
     ),
     # 6. Paires clé=valeur ou clé:valeur en texte brut / query string / logs :
     #    password=xxx, api_key="xxx", token: xxx
