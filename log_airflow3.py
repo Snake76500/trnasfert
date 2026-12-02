@@ -110,7 +110,7 @@ _KEY_VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
             r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
             r"private[_\-]?key|client[_\-]?secret|token"
             r")[A-Za-z0-9_.\-]*\s*[:=]\s*)"
-            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
+            r"(?:\{[^{}]*\}|(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
         ),
         "plain_kv",
     ),
@@ -123,17 +123,40 @@ _KEY_VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
             r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
             r"private[_\-]?key|client[_\-]?secret|token"
             r")\s+)"
+            r"(?![:=])"
             r"(?!(?:is|are|was|were|for|to|in|of|from|with|not|empty|missing|"
             r"invalid|valid|expired|changed|updated|reset|required|set|found|"
             r"est|sont|pour|de|du|des|dans|avec|sans|vide|invalide|valide|"
             r"expir[eé]|requis|trouv[eé]|manquant|d[eé]fini)\b)"
-            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
+            r"(?:\{[^{}]*\}|(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
         ),
         "plain_kv",
     ),
 )
 
-# Motifs regex statiques (PEM, URI, Authorization, Bearer).
+# Motifs regex avec vérification d'exclusion sur la valeur capturée (URI, Authorization, Bearer).
+# Format : (regex_compilée, mode)
+_VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # 2. URI avec identifiants : scheme://user:password@host
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+\-.]*://[^/\s:@]+:)([^@\s'\"`]+)(@)"),
+        "uri",
+    ),
+    # 3. En-têtes HTTP Authorization: Bearer / Basic / Token
+    (
+        re.compile(
+            r"(?i)(authorization\s*[:=]\s*(?:['\"])?(?:bearer|basic|token)\s+)([^\s'\",;}\]]+)"
+        ),
+        "prefix_val",
+    ),
+    # 4. Jetons Bearer isolés (ex. "Bearer eyJ...")
+    (
+        re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]+=*)"),
+        "prefix_val",
+    ),
+)
+
+# Motifs regex statiques (blocs PEM).
 DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 1. Blocs de clés privées PEM
     (
@@ -141,23 +164,6 @@ DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
         ),
         f"-----BEGIN PRIVATE KEY-----\n{MASK}\n-----END PRIVATE KEY-----",
-    ),
-    # 2. URI avec identifiants : scheme://user:password@host
-    (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+\-.]*://[^/\s:@]+:)([^@\s'\"`]+)(@)"),
-        rf"\1{MASK}\3",
-    ),
-    # 3. En-têtes HTTP Authorization: Bearer / Basic / Token
-    (
-        re.compile(
-            r"(?i)(authorization\s*[:=]\s*(?:['\"])?(?:bearer|basic|token)\s+)([^\s'\",;}\]]+)"
-        ),
-        rf"\1{MASK}",
-    ),
-    # 4. Jetons Bearer isolés (ex. "Bearer eyJ...")
-    (
-        re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]+=*)"),
-        rf"\1{MASK}",
     ),
 )
 
@@ -271,13 +277,29 @@ class SecretObfuscator:
             return False
         return bool(SENSITIVE_KEY_PATTERN.search(key))
 
+    def _replace_value_match(self, match: re.Match[str], mode: str) -> str:
+        val = match.group(2)
+        if self.is_excluded_value(val):
+            return match.group(0)
+        if mode == "uri":
+            return f"{match.group(1)}{self.mask}{match.group(3)}"
+        return f"{match.group(1)}{self.mask}"
+
     def _replace_kv_match(self, match: re.Match[str], mode: str) -> str:
         prefix = match.group(1)
         raw_key = prefix.rstrip(" \t\r\n:=").strip("'\"")
         raw_val = match.group(0)[len(prefix) :].strip()
         unquoted_val = raw_val.strip("'\"")
+        # Gère aussi les valeurs uniques encapsulées dans {}, [] ou () (ex: {'ws-123'})
+        unwrapped_val = (
+            raw_val.strip(" \t\r\n'\"{}[]()") if "," not in raw_val else unquoted_val
+        )
 
-        if self.is_excluded_key(raw_key) or self.is_excluded_value(unquoted_val):
+        if (
+            self.is_excluded_key(raw_key)
+            or self.is_excluded_value(unquoted_val)
+            or self.is_excluded_value(unwrapped_val)
+        ):
             return match.group(0)
 
         if mode == "quoted_kv":
@@ -308,6 +330,9 @@ class SecretObfuscator:
         for regex, repl in patterns:
             result = regex.sub(repl, result)
 
+        for regex, mode in _VALUE_REGEX_RULES:
+            result = regex.sub(lambda m, md=mode: self._replace_value_match(m, md), result)
+
         for regex, mode in _KEY_VALUE_REGEX_RULES:
             result = regex.sub(lambda m, md=mode: self._replace_kv_match(m, md), result)
 
@@ -326,6 +351,12 @@ class SecretObfuscator:
                 return value
             if isinstance(value, str) and self.is_excluded_value(value):
                 return value
+            if isinstance(value, (list, tuple, set)):
+                if value and all(
+                    isinstance(item, str) and self.is_excluded_value(item)
+                    for item in value
+                ):
+                    return value
             return self.mask
 
         if isinstance(value, str):
