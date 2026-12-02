@@ -108,10 +108,27 @@ DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         rf"\1{MASK}",
     ),
+    # 7. Mot-clé sensible suivi d'un espace et d'une valeur (sans = ni :) :
+    #    "ceci est un password dfsgdfgdfgdfgdf", "token abc12345"
+    (
+        re.compile(
+            r"(?i)(\b(?:"
+            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
+            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
+            r"private[_\-]?key|client[_\-]?secret|token"
+            r")\s+)"
+            r"(?!(?:is|are|was|were|for|to|in|of|from|with|not|empty|missing|"
+            r"invalid|valid|expired|changed|updated|reset|required|set|found|"
+            r"est|sont|pour|de|du|des|dans|avec|sans|vide|invalide|valide|"
+            r"expir[eé]|requis|trouv[eé]|manquant|d[eé]fini)\b)"
+            r"(?:(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
+        ),
+        rf"\1{MASK}",
+    ),
 )
 
 _RETURNED_VALUE_PREFIX_RE = re.compile(
-    r"^(Done\.\s*Returned value was:\s*)(.*)$", re.DOTALL
+    r"^(Done\.\s*Returned value was\s*:\s*)(.*)$", re.DOTALL
 )
 
 
@@ -278,6 +295,8 @@ class StdlibSecretMaskingFilter(logging.Filter):
         self.obfuscator = obfuscator or default_obfuscator
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, "_airflow3_masked", False):
+            return True
         try:
             # 1. Offusquer d'abord les structures (dict/list/tuple) dans msg / args
             #    sans muter les objets originaux de l'appelant.
@@ -313,6 +332,8 @@ class StdlibSecretMaskingFilter(logging.Filter):
                     continue
                 val = record.__dict__[key]
                 record.__dict__[key] = self.obfuscator.redact(val, key_hint=key)
+
+            record._airflow3_masked = True  # type: ignore[attr-defined]
         except Exception:
             # Un filtre de log ne doit jamais faire planter l'exécution d'une tâche
             pass
@@ -388,6 +409,62 @@ def _inject_structlog_processor(obfuscator: SecretObfuscator) -> None:
     structlog.configure(processors=processors)
 
 
+def _patch_stdlib_logger_handle(obfuscator: SecretObfuscator) -> None:
+    """Enveloppe ``logging.Logger.handle`` pour intercepter 100% des loggers stdlib.
+
+    Indispensable dans Airflow 3 : ``self.log`` dans ``PythonOperator`` (qui émet
+    ``Done. Returned value was: %s``) est un logger enfant (``airflow.task...``)
+    dont les handlers peuvent être recréés dynamiquement par le Task SDK.
+    En interceptant ``Logger.handle``, tout ``LogRecord`` est offusqué avant
+    d'atteindre le moindre handler ou pont ``structlog``.
+    """
+    orig_handle = logging.Logger.handle
+    if getattr(orig_handle, "_airflow3_masker_wrapped", False):
+        return
+
+    flt = StdlibSecretMaskingFilter(obfuscator)
+
+    def _masked_handle(self: logging.Logger, record: logging.LogRecord) -> None:
+        flt.filter(record)
+        orig_handle(self, record)
+
+    _masked_handle._airflow3_masker_wrapped = True  # type: ignore[attr-defined]
+    logging.Logger.handle = _masked_handle  # type: ignore[method-assign]
+
+
+def _patch_structlog_configure(obfuscator: SecretObfuscator) -> None:
+    """Enveloppe ``structlog.configure`` pour injecter le processeur à chaque reconfigure.
+
+    Même si ``task_runner.py`` a déjà importé ``configure_logging`` par valeur
+    (``from airflow.sdk.log import configure_logging``), tout appel interne à
+    ``structlog.configure(processors=...)`` inclura automatiquement notre processeur.
+    """
+    try:
+        import structlog
+    except ImportError:
+        return
+
+    orig_configure = structlog.configure
+    if getattr(orig_configure, "_airflow3_masker_wrapped", False):
+        return
+
+    def _wrapped_configure(*args: Any, **kwargs: Any) -> Any:
+        processors = kwargs.get("processors")
+        if processors is not None:
+            proc_list = list(processors)
+            if not any(getattr(p, "_is_airflow3_secret_masker", False) for p in proc_list):
+                mask_proc = make_structlog_processor(obfuscator)
+                if proc_list:
+                    proc_list.insert(len(proc_list) - 1, mask_proc)
+                else:
+                    proc_list.append(mask_proc)
+            kwargs["processors"] = proc_list
+        return orig_configure(*args, **kwargs)
+
+    _wrapped_configure._airflow3_masker_wrapped = True  # type: ignore[attr-defined]
+    structlog.configure = _wrapped_configure  # type: ignore[assignment]
+
+
 def _patch_airflow3_sdk_logging(obfuscator: SecretObfuscator) -> None:
     """Enveloppe ``airflow.sdk.log.configure_logging`` pour survivre au boot du Task SDK."""
     try:
@@ -440,6 +517,8 @@ def install(
             for pat, repl in extra_patterns:
                 default_obfuscator.add_pattern(pat, repl)
 
+        _patch_stdlib_logger_handle(default_obfuscator)
+        _patch_structlog_configure(default_obfuscator)
         _patch_airflow3_sdk_logging(default_obfuscator)
         _inject_structlog_processor(default_obfuscator)
         _attach_stdlib_filter(default_obfuscator)
