@@ -156,7 +156,7 @@ _VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-# Motifs regex statiques (blocs PEM).
+# Motifs regex statiques (blocs PEM, tokens GitLab préfixés).
 DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 1. Blocs de clés privées PEM
     (
@@ -164,6 +164,20 @@ DEFAULT_REGEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
         ),
         f"-----BEGIN PRIVATE KEY-----\n{MASK}\n-----END PRIVATE KEY-----",
+    ),
+    # 2. Tokens GitLab officiels préfixés (PAT, Deploy, Runner, CI Job, OAuth,
+    #    Pipeline Trigger, Feed, Incoming Mail, K8s Agent, SCIM, Workspace, routables)
+    (
+        re.compile(
+            r"\b(?:glpat|gldt|glrt|glrtr|gljsrt|glcbt|gloas|glptt|glft|glimt|glagent|glsoat|glwt)"
+            r"-[A-Za-z0-9_\-\.]{15,}[A-Za-z0-9_\-]"
+        ),
+        MASK,
+    ),
+    # 3. Ancien format de GitLab Runner Registration Token (GR1348941...)
+    (
+        re.compile(r"\bGR1348941[A-Za-z0-9_\-]{20,}\b"),
+        MASK,
     ),
 )
 
