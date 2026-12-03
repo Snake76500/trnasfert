@@ -36,18 +36,21 @@ from typing import Any
 
 MASK = "***"
 
-# Clés considérées comme sensibles dans les dicts / kwargs structlog / JSON.
-SENSITIVE_KEY_PATTERN = re.compile(
-    r"(?:^|[_\-\.\s])("
+# Mots-clés sensibles partagés entre les règles dict/JSON/texte.
+_CORE_SENSITIVE_KEYWORDS = (
     r"pass(?:word|wd|phrase)?|pwd|"
     r"secret(?:[_\-]?key)?|"
     r"api[_\-]?key|apikey|"
     r"access[_\-]?(?:key|token)|"
-    r"refresh[_\-]?token|id[_\-]?token|auth[_\-]?token|"
-    r"token|bearer|"
-    r"private[_\-]?key|client[_\-]?secret|"
-    r"authorization|credential(?:s)?|conn[_\-]?str|connection[_\-]?string"
-    r")(?:$|[_\-\.\s])",
+    r"refresh[_\-]?token|id[_\-]?token|auth[_\-]?(?:token|key)|"
+    r"token|private[_\-]?key|client[_\-]?secret|"
+    r"keyfile[_\-]?dict|service[_\-]?(?:account|key)|"
+    r"db[_\-]?(?:pass|key)|account[_\-]?key"
+)
+
+# Clés considérées comme sensibles dans les dicts / kwargs structlog / JSON.
+SENSITIVE_KEY_PATTERN = re.compile(
+    rf"(?:^|[_\-\.\s])({_CORE_SENSITIVE_KEYWORDS}|bearer|authorization|credential(?:s)?|conn[_\-]?str|connection[_\-]?string)(?:$|[_\-\.\s])",
     re.IGNORECASE,
 )
 
@@ -78,11 +81,8 @@ _KEY_VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     #     'password': 'xxx', "api_key": "xxx", 'db_password': "a, b}"
     (
         re.compile(
-            r"(?i)(['\"][^'\"]*(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
-            r")[^'\"]*['\"]\s*:\s*)(['\"])(?:\\.|(?!\2).)*\2(?=\s*(?:[,}\]\)]|$))"
+            rf"(?i)(['\"][^'\"]*(?:{_CORE_SENSITIVE_KEYWORDS}|authorization|credential)"
+            r"[^'\"]*['\"]\s*:\s*)(['\"])(?:\\.|(?!\2).)*\2(?=\s*(?:[,}\]\)]|$))"
         ),
         "quoted_kv",
     ),
@@ -91,38 +91,28 @@ _KEY_VALUE_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     #     'db_password': {'xxx'}, 'db_password': ['xxx'], 'db_password': ''xxx"
     (
         re.compile(
-            r"(?i)(['\"][^'\"]*(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"token|private[_\-]?key|client[_\-]?secret|authorization|credential"
-            r")[^'\"]*['\"]\s*:\s*)"
+            rf"(?i)(['\"][^'\"]*(?:{_CORE_SENSITIVE_KEYWORDS}|authorization|credential)"
+            r"[^'\"]*['\"]\s*:\s*)"
             r"(?!\s)(?!(?:None|null|True|False|true|false)\b|['\"]?\*\*\*['\"]?(?:\s*(?:[,}\]\)]|$)))"
             r"(?:\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\)|[^,}\]\r\n]+)"
         ),
         "any_kv",
     ),
     # 6. Paires clé=valeur ou clé:valeur en texte brut / query string / logs :
-    #    password=xxx, api_key="xxx", token: xxx
+    #    password=xxx, api_key="xxx", token: xxx, db_key=xxx, service_account=...
     (
         re.compile(
-            r"(?i)(\b[A-Za-z0-9_.\-]*(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"private[_\-]?key|client[_\-]?secret|token"
-            r")[A-Za-z0-9_.\-]*\s*[:=]\s*)"
+            rf"(?i)(\b[A-Za-z0-9_.\-]*(?:{_CORE_SENSITIVE_KEYWORDS})"
+            r"[A-Za-z0-9_.\-]*\s*[:=]\s*)"
             r"(?:\{[^{}]*\}|(['\"])(?:\\.|(?!\2).)*\2|([^\s,;\]\}\)'\"&]+))"
         ),
         "plain_kv",
     ),
     # 7. Mot-clé sensible suivi d'un espace et d'une valeur (sans = ni :) :
-    #    "ceci est un password dfsgdfgdfgdfgdf", "token abc12345"
+    #    "ceci est un password dfsgdfgdfgdfgdf", "token abc12345", "db_key xyz"
     (
         re.compile(
-            r"(?i)(\b(?:"
-            r"pass(?:word|wd|phrase)?|pwd|secret|api[_\-]?key|apikey|"
-            r"access[_\-]?(?:key|token)|refresh[_\-]?token|auth[_\-]?token|"
-            r"private[_\-]?key|client[_\-]?secret|token"
-            r")\s+)"
+            rf"(?i)(\b(?:{_CORE_SENSITIVE_KEYWORDS})\s+)"
             r"(?![:=])"
             r"(?!(?:is|are|was|were|for|to|in|of|from|with|not|empty|missing|"
             r"invalid|valid|expired|changed|updated|reset|required|set|found|"
